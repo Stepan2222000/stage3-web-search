@@ -7,12 +7,26 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from src.config import PRIORITY_DOMAINS
+from src.stages.currency import ExchangeAPIError
+from src.stages.web_search.aggregator import AggregatedResult, aggregate_results
+from src.stages.web_search.data_validator import validate_results
 from src.stages.web_search.filters import FilteredResult, filter_aftermarket_results
 from src.stages.web_search.pending import (
     PendingURL,
     check_pending_urls,
     load_pending_urls,
     save_pending_urls,
+)
+from src.stages.web_search.results_storage import (
+    save_scrapfly_result_atomic,
+    save_web_search_result,
+    mark_web_search_incomplete,
+    close_pool as close_results_pool,
+)
+from src.stages.web_search.scrapfly_client import (
+    ScrapflyFatalError,
+    ScrapflyCreditsExhausted,
+    scrape_url,
 )
 from src.stages.web_search.serper_client import (
     SerperFatalError,
@@ -43,6 +57,17 @@ class FatalAPIError(Exception):
         super().__init__(message)
 
 
+class ExchangeAPIFailed(Exception):
+    """@alg: web-search/exit-exchange-api-failed
+
+    Exchange Rate API недоступен — STOP batch.
+    """
+
+    def __init__(self, message: str, original_error: Optional[Exception] = None):
+        self.original_error = original_error
+        super().__init__(message)
+
+
 @dataclass
 class WebSearchResult:
     """Результат работы модуля Web Search."""
@@ -52,6 +77,10 @@ class WebSearchResult:
     extracted_weights: list[ExtractedWeight] = field(default_factory=list)
     is_recovery_mode: bool = False
     error: Optional[str] = None
+
+    # Финальные результаты после Scrapfly
+    aggregated: Optional[AggregatedResult] = None
+    status: Optional[str] = None  # "done" или None (incomplete)
 
 
 async def search_web(
@@ -295,3 +324,182 @@ def _merge_prioritize_urls(
         f"Merge: {len(filtered)} → {len(unique)} уникальных → {len(result)} pending"
     )
     return result
+
+
+async def run_scrapfly_pipeline(
+    smart_article: str,
+    pending_urls: list[PendingURL],
+    snippet_weights: list[ExtractedWeight],
+) -> WebSearchResult:
+    """@alg: web-search/scrape-with-scrapfly
+
+    Скрейпинг pending_urls через Scrapfly AI extraction.
+    После скрейпинга: валидация → агрегация → сохранение.
+
+    Args:
+        smart_article: Артикул
+        pending_urls: URL для скрейпинга (из save_pending_urls)
+        snippet_weights: Веса извлечённые из snippet (передаются для агрегации)
+
+    Returns:
+        WebSearchResult с aggregated и status
+
+    Raises:
+        ScrapflyFatalError: неверный ключ или запрет
+        ExchangeAPIFailed: Exchange API недоступен
+    """
+    from src.stages.web_search.scrapfly_client import ScrapflyResult
+
+    logger.info(f"Scrapfly pipeline START: {smart_article}, {len(pending_urls)} URLs")
+
+    scrapfly_results: list[ScrapflyResult] = []
+    credits_exhausted = False
+
+    # @alg: web-search/scrape-with-scrapfly (loop)
+    # Скрейпим каждый URL, сохраняем атомарно
+    for pending in pending_urls:
+        try:
+            result = await scrape_url(
+                url=pending.url,
+                article=smart_article,
+                needs_price=pending.needs_price,
+                needs_weight=pending.needs_weight,
+            )
+            scrapfly_results.append(result)
+
+            # Атомарное сохранение: INSERT + DELETE pending в одной транзакции
+            await save_scrapfly_result_atomic(smart_article, result)
+
+        except ScrapflyFatalError:
+            # FATAL: неверный ключ — STOP batch
+            raise
+
+        except ScrapflyCreditsExhausted:
+            # Credits кончились — прерываем, но сохраняем что есть
+            logger.warning(f"Scrapfly credits exhausted at {pending.url}")
+            credits_exhausted = True
+            break
+
+    if not scrapfly_results and not snippet_weights:
+        # Ничего не получили — но это не ошибка, просто нет данных
+        logger.info(f"No results for {smart_article}")
+        aggregated = AggregatedResult(
+            min_price_usa=None,
+            min_price_source_url=None,
+            min_price_brand=None,
+            weight_kg=None,
+            weight_source=None,
+            all_prices=[],
+            search_stats={"total_urls": len(pending_urls), "scraped": 0},
+        )
+        await save_web_search_result(smart_article, aggregated, status="done")
+        return WebSearchResult(
+            smart_article=smart_article,
+            pending_urls=pending_urls,
+            extracted_weights=snippet_weights,
+            aggregated=aggregated,
+            status="done",
+        )
+
+    # @alg: web-search/check-exchange-status
+    # Валидация результатов (может бросить ExchangeAPIError)
+    try:
+        validated_prices, validated_weights = await validate_results(
+            scrapfly_results, smart_article
+        )
+    except ExchangeAPIError as e:
+        # @alg: web-search/exit-exchange-api-failed
+        logger.critical(f"Exchange API failed: {e}")
+        await mark_web_search_incomplete(smart_article, error=str(e))
+        raise ExchangeAPIFailed(str(e), original_error=e)
+
+    # @alg: web-search/aggregate-results
+    aggregated = aggregate_results(
+        validated_prices=validated_prices,
+        validated_weights=validated_weights,
+        snippet_weights=snippet_weights,
+    )
+
+    # @alg: web-search/save-results
+    if credits_exhausted:
+        # Credits кончились — сохраняем status=NULL (incomplete)
+        await mark_web_search_incomplete(smart_article, error="credits_exhausted")
+        return WebSearchResult(
+            smart_article=smart_article,
+            pending_urls=pending_urls,
+            extracted_weights=snippet_weights,
+            aggregated=aggregated,
+            status=None,  # incomplete
+            error="credits_exhausted",
+        )
+
+    # @alg: web-search/exit-done
+    await save_web_search_result(smart_article, aggregated, status="done")
+
+    logger.info(
+        f"Scrapfly pipeline DONE: {smart_article}, "
+        f"price=${float(aggregated.min_price_usa) if aggregated.min_price_usa else 'N/A'}, "
+        f"weight={float(aggregated.weight_kg) if aggregated.weight_kg else 'N/A'}kg"
+    )
+
+    return WebSearchResult(
+        smart_article=smart_article,
+        pending_urls=pending_urls,
+        extracted_weights=snippet_weights,
+        aggregated=aggregated,
+        status="done",
+    )
+
+
+async def full_web_search(
+    smart_article: str,
+    search_price: bool,
+    search_weight: bool,
+) -> WebSearchResult:
+    """@alg: web-search/start (full pipeline)
+
+    Полный цикл Web Search: Serper → фильтрация → Scrapfly → сохранение.
+
+    Объединяет search_web + run_scrapfly_pipeline в один вызов.
+
+    Args:
+        smart_article: Артикул
+        search_price: Нужна ли цена
+        search_weight: Нужен ли вес
+
+    Returns:
+        WebSearchResult с финальными результатами
+
+    Raises:
+        NoSearchFlagsError: оба флага false
+        FatalAPIError: Serper API критическая ошибка
+        ScrapflyFatalError: Scrapfly API критическая ошибка
+        ExchangeAPIFailed: Exchange API недоступен
+    """
+    # Шаг 1: Serper поиск + фильтрация + pending
+    result = await search_web(smart_article, search_price, search_weight)
+
+    if not result.pending_urls:
+        # Нет URL для скрейпинга — сохраняем пустой результат
+        aggregated = AggregatedResult(
+            min_price_usa=None,
+            min_price_source_url=None,
+            min_price_brand=None,
+            weight_kg=None,
+            weight_source=None,
+            all_prices=[],
+            search_stats={"serper_results": 0, "filtered_out": "all"},
+        )
+        await save_web_search_result(smart_article, aggregated, status="done")
+        result.aggregated = aggregated
+        result.status = "done"
+        return result
+
+    # Шаг 2: Scrapfly скрейпинг + валидация + агрегация
+    final_result = await run_scrapfly_pipeline(
+        smart_article=smart_article,
+        pending_urls=result.pending_urls,
+        snippet_weights=result.extracted_weights,
+    )
+
+    return final_result
