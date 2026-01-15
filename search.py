@@ -21,7 +21,7 @@ from src.stages.web_search.results_storage import (
     save_scrapfly_result_atomic,
     save_web_search_result,
     mark_web_search_incomplete,
-    close_pool as close_results_pool,
+    get_web_search_result,
 )
 from src.stages.web_search.scrapfly_client import (
     ScrapflyFatalError,
@@ -101,6 +101,29 @@ async def search_web(
     Устанавливает статус 'processing', проверяет pending_urls.
     """
     logger.info(f"Web Search START: {smart_article}, price={search_price}, weight={search_weight}")
+
+    # ========================================================================
+    # ЗАЩИТА ОТ ПОВТОРНОЙ ОБРАБОТКИ (можно закомментировать для принудительного перезапуска)
+    # Если status='done' — артикул уже полностью обработан, Serper не нужен
+    # Добавлено: 2026-01-15
+    # ========================================================================
+    existing = await get_web_search_result(smart_article)
+    if existing and existing.get("status") == "done":
+        logger.info(f"ПРОПУСК {smart_article}: уже обработан (status='done')")
+        return WebSearchResult(
+            smart_article=smart_article,
+            status="done",
+            aggregated=AggregatedResult(
+                min_price_usa=existing.get("min_price_usa"),
+                min_price_source_url=existing.get("min_price_source_url"),
+                min_price_brand=existing.get("min_price_brand"),
+                weight_kg=existing.get("weight_kg"),
+                weight_source=existing.get("weight_source"),
+                all_prices=existing.get("all_prices") or [],
+                search_stats=existing.get("search_stats") or {},
+            ),
+        )
+    # ========================================================================
 
     # @alg: web-search/check-pending-urls
     # Проверка: новый поиск или восстановление
@@ -405,6 +428,8 @@ async def run_scrapfly_pipeline(
                 "weight": result.weight,
                 "weight_unit": result.weight_unit,
                 "error": result.error,
+                "exception": result.exception,  # Полный текст ошибки (без ограничения)
+                "explanation": result.explanation,  # Объяснение от модели, почему данные не найдены
             })
 
             # Атомарное сохранение: INSERT + DELETE pending в одной транзакции

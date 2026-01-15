@@ -3,10 +3,12 @@
 @alg: web-search/extract-validate-data
 
 Проверка цен:
-- brand != null, brand в OEM_BRANDS
-- is_oem = true (null/unknown → false)
+- brand != null
+- brand в OEM_BRANDS (гибкое сравнение: регистр/спецсимволы игнорируются, вхождение OK)
 - цена в границах (PRICE_MIN_VALID, PRICE_MAX_VALID)
 - артикул совпадает с искомым
+
+Примечание: is_oem от AI игнорируется — доверяем нашему списку OEM_BRANDS.
 
 Конвертация:
 - Валюты → USD через currency.py
@@ -135,6 +137,65 @@ def normalize_brand(brand: Optional[str]) -> Optional[str]:
     return brand.upper().strip().replace("-", " ")
 
 
+def _normalize_for_comparison(s: str) -> str:
+    """Убрать ВСЕ спецсимволы, только буквы и цифры, uppercase.
+
+    "Sea-Doo" → "SEADOO"
+    "CAN AM" → "CANAM"
+    "Mercedes-Benz" → "MERCEDESBENZ"
+    """
+    return re.sub(r"[^A-Za-z0-9]", "", s).upper()
+
+
+# Кэш нормализованных OEM брендов (создаётся один раз)
+_OEM_BRANDS_NORMALIZED: set[str] = set()
+
+
+def _get_oem_brands_normalized() -> set[str]:
+    """Получить кэш нормализованных OEM брендов."""
+    global _OEM_BRANDS_NORMALIZED
+    if not _OEM_BRANDS_NORMALIZED:
+        _OEM_BRANDS_NORMALIZED = {_normalize_for_comparison(b) for b in OEM_BRANDS}
+    return _OEM_BRANDS_NORMALIZED
+
+
+# Минимальная длина OEM бренда для substring-match (защита от "KN" в "UNKNOWNBRAND")
+_MIN_OEM_LENGTH_FOR_SUBSTRING = 3
+
+
+def is_brand_oem(brand: Optional[str]) -> bool:
+    """Проверить является ли бренд OEM.
+
+    Гибкое сравнение:
+    - Нечувствительно к регистру и спецсимволам
+    - Вхождение: если OEM бренд (≥3 символов) является частью brand — OK
+
+    Примеры:
+    - "Sea-Doo" → SEADOO совпадает с SEADOO в списке → True
+    - "Genuine Sea-Doo Parts" → содержит SEADOO → True
+    - "Unknown Brand" → "KN" слишком короткий, не совпадает → False
+    """
+    if not brand:
+        return False
+
+    brand_norm = _normalize_for_comparison(brand)
+    if not brand_norm:
+        return False
+
+    oem_normalized = _get_oem_brands_normalized()
+
+    # Точное совпадение (любая длина)
+    if brand_norm in oem_normalized:
+        return True
+
+    # Вхождение: OEM бренд ≥3 символов является substring в brand
+    for oem in oem_normalized:
+        if len(oem) >= _MIN_OEM_LENGTH_FOR_SUBSTRING and oem in brand_norm:
+            return True
+
+    return False
+
+
 async def validate_price(
     result: ScrapflyResult,
     target_article: str,
@@ -145,11 +206,13 @@ async def validate_price(
 
     Проверки (REQ-4, REQ-5):
     1. brand != null
-    2. brand в OEM_BRANDS
-    3. is_oem = true (null/unknown → false, значит невалидно)
-    4. цена в границах
-    5. артикул совпадает с искомым
-    6. валюта известна
+    2. brand в OEM_BRANDS (гибкое сравнение: без учёта регистра/спецсимволов + вхождение)
+    3. цена в границах
+    4. артикул совпадает с искомым
+    5. валюта известна
+
+    Примечание: is_oem от AI игнорируется — если бренд прошёл проверку по OEM_BRANDS,
+    этого достаточно (AI может ошибаться, наш список брендов надёжнее).
 
     Returns:
         ValidatedPrice с price_usd или validation_reason
@@ -180,9 +243,9 @@ async def validate_price(
             validation_reason="brand_null",
         )
 
-    # REQ-4.2: brand в OEM_BRANDS
-    brand_norm = normalize_brand(result.brand)
-    if brand_norm not in OEM_BRANDS:
+    # REQ-4.2: brand в OEM_BRANDS (гибкое сравнение)
+    # Если бренд прошёл проверку — is_oem от AI игнорируется (AI может ошибаться)
+    if not is_brand_oem(result.brand):
         return ValidatedPrice(
             url=url,
             price_usd=None,
@@ -191,19 +254,6 @@ async def validate_price(
             brand=result.brand,
             is_valid=False,
             validation_reason="brand_not_oem",
-        )
-
-    # REQ-4.3: is_oem coercion (null/unknown → false)
-    is_oem = result.is_oem
-    if is_oem is None or is_oem is False:
-        return ValidatedPrice(
-            url=url,
-            price_usd=None,
-            price_original=result.price,
-            currency=result.currency,
-            brand=result.brand,
-            is_valid=False,
-            validation_reason="is_oem_false",
         )
 
     # REQ-5: Артикул должен быть найден и совпадать
@@ -227,6 +277,18 @@ async def validate_price(
             brand=result.brand,
             is_valid=False,
             validation_reason="article_mismatch",
+        )
+
+    # Проверка наличия товара: товары не в наличии невалидны
+    if result.in_stock is False:
+        return ValidatedPrice(
+            url=url,
+            price_usd=None,
+            price_original=result.price,
+            currency=result.currency,
+            brand=result.brand,
+            is_valid=False,
+            validation_reason="out_of_stock",
         )
 
     # REQ-3: Валюта известна
@@ -297,13 +359,13 @@ def validate_weight(result: ScrapflyResult) -> ValidatedWeight:
     """
     url = result.url
 
-    # Нет данных о весе
-    if result.weight is None:
+    # Нет данных о весе или вес <= 0
+    if result.weight is None or result.weight <= 0:
         return ValidatedWeight(
             url=url,
             weight_kg=None,
-            weight_original=None,
-            weight_unit=None,
+            weight_original=result.weight,
+            weight_unit=result.weight_unit,
             is_valid=False,
         )
 

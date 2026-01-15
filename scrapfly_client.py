@@ -68,9 +68,12 @@ class ScrapflyResult:
     weight: Optional[float] = None
     weight_unit: Optional[str] = None
 
-    # Ошибки
+    # Ошибки и исключения
     error: Optional[str] = None
-    raw_response: Optional[str] = None
+    exception: Optional[str] = None  # Полный текст ошибки/исключения (без ограничения)
+    
+    # Объяснение от модели
+    explanation: Optional[str] = None  # Объяснение, почему данные не найдены
 
 
 def _build_prompt(article: str, needs_price: bool, needs_weight: bool) -> str:
@@ -92,7 +95,8 @@ def _build_prompt(article: str, needs_price: bool, needs_weight: bool) -> str:
   "article_found": "<артикул найденный на странице или null>",
   "in_stock": <true/false/null>,
   "weight": <число или null>,
-  "weight_unit": "<kg/lb/oz/g или null>"
+  "weight_unit": "<kg/lb/oz/g или null>",
+  "explanation": "<краткое объяснение, почему данные не найдены или null, если все данные найдены - верни null>"
 }}
 
 Известные OEM бренды (это НЕ полный список, могут быть другие!):
@@ -101,7 +105,11 @@ def _build_prompt(article: str, needs_price: bool, needs_weight: bool) -> str:
 Правила определения is_oem:
 - is_oem = true если бренд из списка выше ИЛИ это явно оригинальная запчасть производителя автомобиля
 - is_oem = false если это aftermarket, replica, подделка, или неизвестный бренд
-- Извлекай данные только для точного артикула, не для похожих товаров'''
+- Извлекай данные только для точного артикула, не для похожих товаров
+
+ВАЖНО: Товары, которых нет в наличии (in_stock = false), не подходят и не должны считаться валидными.
+КРИТИЧЕСКИ ВАЖНО: Цену нельзя выдумывать или домысливать. Если цена не указана на странице — верни null. Цена должна быть реально видна на странице.
+В поле explanation укажи краткую причину, почему цена/данные не найдены (например: "цена не видна на странице", "артикул не найден", "цена загружается через JavaScript" и т.д.). Если все данные найдены — верни null в explanation.'''
 
     elif needs_price:
         return f'''Извлеки цену товара с артикулом "{article}".
@@ -115,7 +123,8 @@ def _build_prompt(article: str, needs_price: bool, needs_weight: bool) -> str:
   "is_oem": <true/false>,
   "brand": "<название бренда или null>",
   "article_found": "<артикул найденный на странице или null>",
-  "in_stock": <true/false/null>
+  "in_stock": <true/false/null>,
+  "explanation": "<краткое объяснение, почему данные не найдены или null, если все данные найдены - верни null>"
 }}
 
 Известные OEM бренды (это НЕ полный список, могут быть другие!):
@@ -125,7 +134,11 @@ def _build_prompt(article: str, needs_price: bool, needs_weight: bool) -> str:
 - is_oem = true если бренд из списка выше ИЛИ это явно оригинальная запчасть производителя автомобиля
 - is_oem = false если это aftermarket, replica, подделка, или неизвестный бренд
 - Извлекай цену только для точного артикула, не для похожих товаров
-- Если артикул не найден на странице — верни null во всех полях'''
+- Если артикул не найден на странице — верни null во всех полях
+
+ВАЖНО: Товары, которых нет в наличии (in_stock = false), не подходят и не должны считаться валидными.
+КРИТИЧЕСКИ ВАЖНО: Цену нельзя выдумывать или домысливать. Если цена не указана на странице — верни null. Цена должна быть реально видна на странице.
+В поле explanation укажи краткую причину, почему цена/данные не найдены (например: "цена не видна на странице", "артикул не найден", "цена загружается через JavaScript" и т.д.). Если все данные найдены — верни null в explanation.'''
 
     else:  # needs_weight only
         return f'''Извлеки вес товара с артикулом "{article}".
@@ -242,10 +255,27 @@ async def scrape_url(
                     if response.status_code == 200:
                         data = response.json()
 
-                        # Проверяем credits
+                        # Проверяем ошибки в result.error
                         error_info = data.get("result", {}).get("error") or {}
-                        if error_info.get("code") == "ERR::ACCOUNT::NO_CREDITS":
+                        error_code = error_info.get("code")
+
+                        # Credits exhausted — критическая ошибка
+                        if error_code == "ERR::ACCOUNT::NO_CREDITS":
                             raise ScrapflyCreditsExhausted("Scrapfly credits exhausted")
+
+                        # Любая другая ошибка от Scrapfly (403, 404, блокировка и т.д.)
+                        if error_code:
+                            error_msg = f"{error_code}: {error_info.get('message', 'unknown')}"
+                            http_code = error_info.get("http_code")
+                            if http_code:
+                                error_msg = f"HTTP {http_code} - {error_msg}"
+                            logger.warning(f"Scrapfly error for {url[:50]}...: {error_msg}")
+                            return ScrapflyResult(
+                                url=url,
+                                success=False,
+                                error=error_msg,
+                                exception=str(error_info),  # Полный текст ошибки без ограничения
+                            )
 
                         # Получаем AI extraction result
                         # ВАЖНО: данные в result.extracted_data.data (уже dict!)
@@ -253,15 +283,11 @@ async def scrape_url(
                         extracted_data = data.get("result", {}).get("extracted_data") or {}
                         parsed = extracted_data.get("data")  # Это уже dict, не строка!
 
-                        # Сохраняем raw для отладки
-                        raw_response = str(parsed) if parsed else ""
-
                         if not parsed:
-                            # AI не вернул данные — это не ошибка, просто нет данных
+                            # AI не вернул данные — запрос прошёл, но данных нет
                             return ScrapflyResult(
                                 url=url,
                                 success=True,
-                                raw_response=raw_response,
                             )
 
                         # extracted_data.data уже распарсен, не нужно парсить!
@@ -277,7 +303,7 @@ async def scrape_url(
                             in_stock=parsed.get("in_stock"),
                             weight=parsed.get("weight"),
                             weight_unit=parsed.get("weight_unit") or parsed.get("unit"),
-                            raw_response=raw_response[:2000],
+                            explanation=parsed.get("explanation"),
                         )
 
                     status = response.status_code

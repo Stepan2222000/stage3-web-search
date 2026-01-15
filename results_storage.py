@@ -58,7 +58,7 @@ async def save_scrapfly_result_atomic(
                 """
                 INSERT INTO image_scraper.scrapfly_results (
                     smart_article, url, price, currency, is_oem, brand,
-                    article_found, in_stock, weight, weight_unit, error, raw_response
+                    article_found, in_stock, weight, weight_unit, error, exception
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 ON CONFLICT (smart_article, url) DO UPDATE SET
                     price = EXCLUDED.price,
@@ -70,7 +70,7 @@ async def save_scrapfly_result_atomic(
                     weight = EXCLUDED.weight,
                     weight_unit = EXCLUDED.weight_unit,
                     error = EXCLUDED.error,
-                    raw_response = EXCLUDED.raw_response,
+                    exception = EXCLUDED.exception,
                     created_at = NOW()
                 """,
                 smart_article,
@@ -84,7 +84,7 @@ async def save_scrapfly_result_atomic(
                 result.weight,
                 result.weight_unit,
                 result.error,
-                result.raw_response[:2000] if result.raw_response else None,
+                result.exception,
             )
 
             # DELETE из pending_urls

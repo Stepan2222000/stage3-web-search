@@ -62,7 +62,7 @@ async def search_price_serper(article: str) -> SerperSearchResult:
     # Нормализация: убираем спецсимволы
     normalized = re.sub(r"[^\w\s-]", " ", article)
     normalized = re.sub(r"\s+", " ", normalized).strip()
-    query = f'"{normalized}" OEM price buy in usa'
+    query = f'{normalized} OEM price buy in usa'
     return await _search_serper(query, "price")
 
 
@@ -74,7 +74,7 @@ async def search_weight_serper(article: str) -> SerperSearchResult:
     """
     normalized = re.sub(r"[^\w\s-]", " ", article)
     normalized = re.sub(r"\s+", " ", normalized).strip()
-    query = f'"{normalized}" weight'
+    query = f'{normalized} weight'
     return await _search_serper(query, "weight")
 
 
