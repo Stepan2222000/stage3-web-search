@@ -6,22 +6,9 @@
 import logging
 from typing import Optional
 
-import asyncpg
-
-from src.config import VALIDATION_INFO
+from src.stages.web_search.db import get_pool
 
 logger = logging.getLogger(__name__)
-
-# Connection pool (используем тот же что в pending.py)
-_pool: Optional[asyncpg.Pool] = None
-
-
-async def _get_pool() -> asyncpg.Pool:
-    """Получить connection pool."""
-    global _pool
-    if _pool is None:
-        _pool = await asyncpg.create_pool(**VALIDATION_INFO.to_dict())
-    return _pool
 
 
 async def save_filter_audit(
@@ -35,7 +22,7 @@ async def save_filter_audit(
 
     Сохранение отфильтрованного URL с причиной (REQ-12).
     """
-    pool = await _get_pool()
+    pool = await get_pool()
     async with pool.acquire() as conn:
         await conn.execute(
             """
@@ -62,7 +49,7 @@ async def save_filter_audit_batch(
     if not filtered_results:
         return
 
-    pool = await _get_pool()
+    pool = await get_pool()
     async with pool.acquire() as conn:
         await conn.executemany(
             """

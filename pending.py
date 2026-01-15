@@ -3,19 +3,13 @@
 Хранение в БД: image_scraper.pending_urls (validation_info)
 """
 
-import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Optional
 
-import asyncpg
-
-from src.config import VALIDATION_INFO
+from src.stages.web_search.db import get_pool
 
 logger = logging.getLogger(__name__)
-
-# Connection pool (инициализируется лениво)
-_pool: Optional[asyncpg.Pool] = None
 
 
 @dataclass
@@ -29,22 +23,13 @@ class PendingURL:
     snippet: Optional[str] = None
 
 
-async def _get_pool() -> asyncpg.Pool:
-    """Получить connection pool (lazy initialization)."""
-    global _pool
-    if _pool is None:
-        _pool = await asyncpg.create_pool(**VALIDATION_INFO.to_dict())
-        logger.info("Создан connection pool для pending URLs")
-    return _pool
-
-
 async def check_pending_urls(smart_article: str) -> bool:
     """@alg: web-search/check-pending-urls
 
     Проверка наличия pending URLs для артикула.
     Если есть — режим ВОССТАНОВЛЕНИЕ (пропустить Serper).
     """
-    pool = await _get_pool()
+    pool = await get_pool()
     async with pool.acquire() as conn:
         count = await conn.fetchval(
             """
@@ -65,7 +50,7 @@ async def load_pending_urls(smart_article: str) -> list[PendingURL]:
     Загрузка pending URLs для восстановления.
     После загрузки — переход к Scrapfly (task 3.14).
     """
-    pool = await _get_pool()
+    pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
@@ -100,7 +85,7 @@ async def save_pending_urls(smart_article: str, urls: list[PendingURL]) -> None:
     if not urls:
         return
 
-    pool = await _get_pool()
+    pool = await get_pool()
     async with pool.acquire() as conn:
         # Используем INSERT ... ON CONFLICT для идемпотентности
         await conn.executemany(
@@ -131,7 +116,7 @@ async def save_pending_urls(smart_article: str, urls: list[PendingURL]) -> None:
 
 async def clear_pending_urls(smart_article: str) -> None:
     """Очистка pending URLs после успешной обработки."""
-    pool = await _get_pool()
+    pool = await get_pool()
     async with pool.acquire() as conn:
         deleted = await conn.execute(
             """
@@ -141,16 +126,3 @@ async def clear_pending_urls(smart_article: str) -> None:
             smart_article,
         )
     logger.info(f"Pending URLs очищены для {smart_article}: {deleted}")
-
-
-async def close_pool() -> None:
-    """Закрыть connection pool (при завершении)."""
-    global _pool
-    if _pool is not None:
-        try:
-            await asyncio.wait_for(_pool.close(), timeout=5.0)
-        except asyncio.TimeoutError:
-            logger.warning("Таймаут закрытия connection pool, принудительное завершение")
-            _pool.terminate()
-        _pool = None
-        logger.info("Connection pool закрыт")

@@ -1,7 +1,5 @@
 """HTTP клиент для Scrapfly API с AI extraction.
 
-@alg: web-search/scrape-with-scrapfly
-
 Скрейпинг страниц через Scrapfly с динамическими промптами.
 - Retry для внешних ошибок (timeout, 503)
 - JSON невалидный = НЕ retry, сохранить error="invalid_json"
@@ -34,6 +32,17 @@ logger = logging.getLogger(__name__)
 SCRAPFLY_URL = "https://api.scrapfly.io/scrape"
 
 _semaphore: Optional[asyncio.Semaphore] = None
+_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+async def _get_semaphore() -> asyncio.Semaphore:
+    """Получить семафор с проверкой текущего event loop."""
+    global _semaphore, _semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _semaphore is None or _semaphore_loop != loop:
+        _semaphore = asyncio.Semaphore(SCRAPFLY_SEMAPHORE)
+        _semaphore_loop = loop
+    return _semaphore
 
 
 class ScrapflyFatalError(Exception):
@@ -228,14 +237,12 @@ async def scrape_url(
         ScrapflyFatalError: неверный ключ или запрет
         ScrapflyCreditsExhausted: credits кончились
     """
-    global _semaphore
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(SCRAPFLY_SEMAPHORE)
+    semaphore = await _get_semaphore()
 
     prompt = _build_prompt(article, needs_price, needs_weight)
     render_js = _should_render_js(url)
 
-    async with _semaphore:
+    async with semaphore:
         logger.info(f"Scrapfly: {url[:60]}... (js={render_js})")
 
         for attempt in range(SCRAPFLY_RETRY_COUNT + 1):

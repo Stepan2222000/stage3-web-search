@@ -1,7 +1,5 @@
 """Агрегация результатов Web Search.
 
-@alg: web-search/aggregate-results
-
 Агрегация (REQ-6):
 - min_price_usa = минимальная из валидных цен
 - weight_kg = минимальный из найденных весов (из РАЗНЫХ URL)

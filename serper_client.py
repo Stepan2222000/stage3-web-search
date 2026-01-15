@@ -24,6 +24,17 @@ logger = logging.getLogger(__name__)
 SERPER_URL = "https://google.serper.dev/search"
 
 _semaphore: Optional[asyncio.Semaphore] = None
+_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+async def _get_semaphore() -> asyncio.Semaphore:
+    """Получить семафор с проверкой текущего event loop."""
+    global _semaphore, _semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _semaphore is None or _semaphore_loop != loop:
+        _semaphore = asyncio.Semaphore(SERPER_SEMAPHORE)
+        _semaphore_loop = loop
+    return _semaphore
 
 
 class SerperFatalError(Exception):
@@ -80,11 +91,9 @@ async def search_weight_serper(article: str) -> SerperSearchResult:
 
 async def _search_serper(query: str, search_type: str) -> SerperSearchResult:
     """Выполняет поиск через Serper API с retry."""
-    global _semaphore
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(SERPER_SEMAPHORE)
+    semaphore = await _get_semaphore()
 
-    async with _semaphore:
+    async with semaphore:
         logger.info(f"Serper [{search_type}]: {query[:60]}...")
 
         for attempt in range(SERPER_RETRY_COUNT + 1):

@@ -22,6 +22,7 @@ from src.stages.web_search.results_storage import (
     save_web_search_result,
     mark_web_search_incomplete,
     get_web_search_result,
+    try_acquire_processing,
 )
 from src.stages.web_search.scrapfly_client import (
     ScrapflyFatalError,
@@ -103,9 +104,9 @@ async def search_web(
     logger.info(f"Web Search START: {smart_article}, price={search_price}, weight={search_weight}")
 
     # ========================================================================
-    # ЗАЩИТА ОТ ПОВТОРНОЙ ОБРАБОТКИ (можно закомментировать для принудительного перезапуска)
-    # Если status='done' — артикул уже полностью обработан, Serper не нужен
-    # Добавлено: 2026-01-15
+    # ЗАЩИТА ОТ ПОВТОРНОЙ ОБРАБОТКИ
+    # 1. Если status='done' — уже готов, пропускаем
+    # 2. Если status='processing' — уже обрабатывается другим процессом
     # ========================================================================
     existing = await get_web_search_result(smart_article)
     if existing and existing.get("status") == "done":
@@ -122,6 +123,16 @@ async def search_web(
                 all_prices=existing.get("all_prices") or [],
                 search_stats=existing.get("search_stats") or {},
             ),
+        )
+
+    # @alg: web-search/check-processing-status
+    # Атомарный захват артикула (защита от race condition)
+    if not await try_acquire_processing(smart_article):
+        logger.warning(f"ПРОПУСК {smart_article}: уже обрабатывается другим процессом")
+        return WebSearchResult(
+            smart_article=smart_article,
+            status="already_processing",
+            error="Артикул уже обрабатывается другим процессом",
         )
     # ========================================================================
 
@@ -574,6 +585,10 @@ async def full_web_search(
     """
     # Шаг 1: Serper поиск + фильтрация + pending
     result = await search_web(smart_article, search_price, search_weight)
+
+    # Защита от race condition: если уже обрабатывается или готов — не трогаем БД
+    if result.status in ("already_processing", "done"):
+        return result
 
     if not result.pending_urls:
         # Нет URL для скрейпинга — сохраняем пустой результат

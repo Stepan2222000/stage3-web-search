@@ -1,13 +1,12 @@
 """Сохранение результатов Web Search в БД.
 
-@alg: web-search/save-results
-
 Атомарные транзакции (REQ-2):
 - INSERT в scrapfly_results + DELETE из pending_urls в ОДНОЙ транзакции
 - Гарантия консистентности при падении
 
 Статусы web_search_results (REQ-7):
 - 'done' — работа ЗАВЕРШЕНА (результаты могут быть null)
+- 'processing' — в процессе обработки (защита от race condition)
 - NULL — работа НЕ завершена (credits кончились, API error)
 """
 
@@ -18,22 +17,11 @@ from typing import Optional
 
 import asyncpg
 
-from src.config import VALIDATION_INFO
+from src.stages.web_search.db import get_pool
 from src.stages.web_search.scrapfly_client import ScrapflyResult
 from src.stages.web_search.aggregator import AggregatedResult
 
 logger = logging.getLogger(__name__)
-
-# Connection pool
-_pool: Optional[asyncpg.Pool] = None
-
-
-async def _get_pool() -> asyncpg.Pool:
-    """Получить connection pool."""
-    global _pool
-    if _pool is None:
-        _pool = await asyncpg.create_pool(**VALIDATION_INFO.to_dict())
-    return _pool
 
 
 async def save_scrapfly_result_atomic(
@@ -44,60 +32,74 @@ async def save_scrapfly_result_atomic(
 
     Сохранить результат Scrapfly и удалить из pending_urls.
     АТОМАРНО в одной транзакции (REQ-2).
+    С retry для recoverable ошибок БД.
 
     Args:
         smart_article: Артикул
         result: Результат от Scrapfly
     """
-    pool = await _get_pool()
+    pool = await get_pool()
 
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            # INSERT в scrapfly_results
-            await conn.execute(
-                """
-                INSERT INTO image_scraper.scrapfly_results (
-                    smart_article, url, price, currency, is_oem, brand,
-                    article_found, in_stock, weight, weight_unit, error, exception
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                ON CONFLICT (smart_article, url) DO UPDATE SET
-                    price = EXCLUDED.price,
-                    currency = EXCLUDED.currency,
-                    is_oem = EXCLUDED.is_oem,
-                    brand = EXCLUDED.brand,
-                    article_found = EXCLUDED.article_found,
-                    in_stock = EXCLUDED.in_stock,
-                    weight = EXCLUDED.weight,
-                    weight_unit = EXCLUDED.weight_unit,
-                    error = EXCLUDED.error,
-                    exception = EXCLUDED.exception,
-                    created_at = NOW()
-                """,
-                smart_article,
-                result.url,
-                result.price,
-                result.currency,
-                result.is_oem,
-                result.brand,
-                result.article_found,
-                result.in_stock,
-                result.weight,
-                result.weight_unit,
-                result.error,
-                result.exception,
-            )
+    for attempt in range(3):
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    # INSERT в scrapfly_results
+                    await conn.execute(
+                        """
+                        INSERT INTO image_scraper.scrapfly_results (
+                            smart_article, url, price, currency, is_oem, brand,
+                            article_found, in_stock, weight, weight_unit, error, exception
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                        ON CONFLICT (smart_article, url) DO UPDATE SET
+                            price = EXCLUDED.price,
+                            currency = EXCLUDED.currency,
+                            is_oem = EXCLUDED.is_oem,
+                            brand = EXCLUDED.brand,
+                            article_found = EXCLUDED.article_found,
+                            in_stock = EXCLUDED.in_stock,
+                            weight = EXCLUDED.weight,
+                            weight_unit = EXCLUDED.weight_unit,
+                            error = EXCLUDED.error,
+                            exception = EXCLUDED.exception,
+                            created_at = NOW()
+                        """,
+                        smart_article,
+                        result.url,
+                        result.price,
+                        result.currency,
+                        result.is_oem,
+                        result.brand,
+                        result.article_found,
+                        result.in_stock,
+                        result.weight,
+                        result.weight_unit,
+                        result.error,
+                        result.exception,
+                    )
 
-            # DELETE из pending_urls
-            await conn.execute(
-                """
-                DELETE FROM image_scraper.pending_urls
-                WHERE smart_article = $1 AND url = $2
-                """,
-                smart_article,
-                result.url,
-            )
-
-    logger.debug(f"Saved scrapfly result (atomic): {result.url[:50]}...")
+                    # DELETE из pending_urls
+                    await conn.execute(
+                        """
+                        DELETE FROM image_scraper.pending_urls
+                        WHERE smart_article = $1 AND url = $2
+                        """,
+                        smart_article,
+                        result.url,
+                    )
+            logger.debug(f"Saved scrapfly result (atomic): {result.url[:50]}...")
+            return
+        except (
+            asyncpg.ConnectionDoesNotExistError,
+            asyncpg.InterfaceError,
+            asyncpg.TooManyConnectionsError,
+        ) as e:
+            # Retry на recoverable ошибки соединения
+            if attempt < 2:
+                logger.warning(f"DB retry {attempt + 1}/3: {e}")
+                await asyncio.sleep(1 * (attempt + 1))
+                continue
+            raise
 
 
 async def save_scrapfly_results_batch(
@@ -129,7 +131,7 @@ async def save_web_search_result(
         aggregated: Агрегированный результат
         status: Статус ('done' или None)
     """
-    pool = await _get_pool()
+    pool = await get_pool()
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -179,7 +181,7 @@ async def mark_web_search_incomplete(smart_article: str, error: Optional[str] = 
         smart_article: Артикул
         error: Причина (опционально)
     """
-    pool = await _get_pool()
+    pool = await get_pool()
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -201,7 +203,7 @@ async def mark_web_search_incomplete(smart_article: str, error: Optional[str] = 
 
 async def get_web_search_result(smart_article: str) -> Optional[dict]:
     """Получить сохранённый результат Web Search."""
-    pool = await _get_pool()
+    pool = await get_pool()
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -230,14 +232,38 @@ async def get_web_search_result(smart_article: str) -> Optional[dict]:
     }
 
 
-async def close_pool() -> None:
-    """Закрыть connection pool."""
-    global _pool
-    if _pool is not None:
-        try:
-            await asyncio.wait_for(_pool.close(), timeout=5.0)
-        except asyncio.TimeoutError:
-            logger.warning("Таймаут закрытия connection pool, принудительное завершение")
-            _pool.terminate()
-        _pool = None
-        logger.info("Results storage pool closed")
+async def try_acquire_processing(smart_article: str) -> bool:
+    """@alg: web-search/check-processing-status
+
+    Атомарный захват артикула для обработки (защита от race condition).
+
+    Пытается установить status='processing'. Если артикул уже
+    обрабатывается или завершён — возвращает False.
+
+    Returns:
+        True если захват успешен, False если уже обрабатывается/завершён.
+    """
+    pool = await get_pool()
+
+    async with pool.acquire() as conn:
+        # Атомарный INSERT/UPDATE с условием
+        result = await conn.fetchval(
+            """
+            INSERT INTO image_scraper.web_search_results (smart_article, status)
+            VALUES ($1, 'processing')
+            ON CONFLICT (smart_article) DO UPDATE
+                SET status = 'processing', updated_at = NOW()
+                WHERE image_scraper.web_search_results.status IS NULL
+                   OR image_scraper.web_search_results.status NOT IN ('processing', 'done')
+            RETURNING smart_article
+            """,
+            smart_article,
+        )
+
+    acquired = result is not None
+    if acquired:
+        logger.info(f"Захвачен артикул для обработки: {smart_article}")
+    else:
+        logger.debug(f"Артикул уже обрабатывается или завершён: {smart_article}")
+
+    return acquired
