@@ -249,7 +249,8 @@ async def scrape_url(
 
                         # Получаем AI extraction result
                         # ВАЖНО: данные в result.extracted_data.data (уже dict!)
-                        extracted_data = data.get("result", {}).get("extracted_data", {})
+                        # Используем `or {}` т.к. .get() вернёт None если ключ есть но значение None
+                        extracted_data = data.get("result", {}).get("extracted_data") or {}
                         parsed = extracted_data.get("data")  # Это уже dict, не строка!
 
                         # Сохраняем raw для отладки

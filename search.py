@@ -82,6 +82,13 @@ class WebSearchResult:
     aggregated: Optional[AggregatedResult] = None
     status: Optional[str] = None  # "done" или None (incomplete)
 
+    # DEBUG: Промежуточные данные для детального отчёта
+    debug_serper_results: list = field(default_factory=list)  # Сырые результаты Serper
+    debug_filtered_results: list = field(default_factory=list)  # После фильтрации
+    debug_scrapfly_results: list = field(default_factory=list)  # Результаты Scrapfly
+    debug_validated_prices: list = field(default_factory=list)  # Валидация цен
+    debug_validated_weights: list = field(default_factory=list)  # Валидация весов
+
 
 async def search_web(
     smart_article: str,
@@ -132,19 +139,30 @@ async def search_web(
     if weight_result and not weight_result.success:
         logger.warning(f"Ошибка поиска веса: {weight_result.error}")
 
-    # Собираем результаты от обоих поисков
+    # Собираем результаты от обоих поисков с указанием источника
     all_serper_results = []
+    debug_serper = []  # DEBUG: сырые результаты с источником
     if price_result and price_result.results:
         all_serper_results.extend(price_result.results)
+        for r in price_result.results:
+            debug_serper.append({"url": r.link, "title": r.title, "snippet": r.snippet, "source": "price_search"})
     if weight_result and weight_result.results:
         all_serper_results.extend(weight_result.results)
+        for r in weight_result.results:
+            debug_serper.append({"url": r.link, "title": r.title, "snippet": r.snippet, "source": "weight_search"})
 
     if not all_serper_results:
         logger.info(f"Нет результатов от Serper для {smart_article}")
-        return WebSearchResult(smart_article=smart_article)
+        return WebSearchResult(smart_article=smart_article, debug_serper_results=debug_serper)
 
     # @alg: web-search/filter-aftermarket-results
     filtered = filter_aftermarket_results(all_serper_results)
+
+    # DEBUG: сохраняем результаты фильтрации
+    debug_filtered = [
+        {"url": f.url, "title": f.title, "snippet": f.snippet, "passed": f.passed, "filter_reason": f.filter_reason}
+        for f in filtered
+    ]
 
     # REQ-12: Аудит фильтрации — сохраняем отфильтрованные URL с причиной
     rejected = [f for f in filtered if not f.passed]
@@ -158,7 +176,11 @@ async def search_web(
     passed = [f for f in filtered if f.passed]
     if not passed:
         logger.info(f"Все URL отфильтрованы для {smart_article}")
-        return WebSearchResult(smart_article=smart_article)
+        return WebSearchResult(
+            smart_article=smart_article,
+            debug_serper_results=debug_serper,
+            debug_filtered_results=debug_filtered,
+        )
 
     # @alg: web-search/try-extract-weight-from-snippets
     extracted_weights = []
@@ -188,6 +210,8 @@ async def search_web(
         smart_article=smart_article,
         pending_urls=pending_urls,
         extracted_weights=extracted_weights,
+        debug_serper_results=debug_serper,
+        debug_filtered_results=debug_filtered,
     )
 
 
@@ -353,6 +377,7 @@ async def run_scrapfly_pipeline(
     logger.info(f"Scrapfly pipeline START: {smart_article}, {len(pending_urls)} URLs")
 
     scrapfly_results: list[ScrapflyResult] = []
+    debug_scrapfly: list[dict] = []  # DEBUG: результаты Scrapfly
     credits_exhausted = False
 
     # @alg: web-search/scrape-with-scrapfly (loop)
@@ -366,6 +391,21 @@ async def run_scrapfly_pipeline(
                 needs_weight=pending.needs_weight,
             )
             scrapfly_results.append(result)
+
+            # DEBUG: сохраняем результат Scrapfly
+            debug_scrapfly.append({
+                "url": result.url,
+                "success": result.success,
+                "price": result.price,
+                "currency": result.currency,
+                "is_oem": result.is_oem,
+                "brand": result.brand,
+                "article_found": result.article_found,
+                "in_stock": result.in_stock,
+                "weight": result.weight,
+                "weight_unit": result.weight_unit,
+                "error": result.error,
+            })
 
             # Атомарное сохранение: INSERT + DELETE pending в одной транзакции
             await save_scrapfly_result_atomic(smart_article, result)
@@ -399,6 +439,7 @@ async def run_scrapfly_pipeline(
             extracted_weights=snippet_weights,
             aggregated=aggregated,
             status="done",
+            debug_scrapfly_results=debug_scrapfly,
         )
 
     # @alg: web-search/check-exchange-status
@@ -412,6 +453,30 @@ async def run_scrapfly_pipeline(
         logger.critical(f"Exchange API failed: {e}")
         await mark_web_search_incomplete(smart_article, error=str(e))
         raise ExchangeAPIFailed(str(e), original_error=e)
+
+    # DEBUG: сохраняем результаты валидации
+    debug_validated_prices = [
+        {
+            "url": vp.url,
+            "price_original": vp.price_original,
+            "currency": vp.currency,
+            "price_usd": float(vp.price_usd) if vp.price_usd else None,
+            "brand": vp.brand,
+            "is_valid": vp.is_valid,
+            "validation_reason": vp.validation_reason,
+        }
+        for vp in validated_prices
+    ]
+    debug_validated_weights = [
+        {
+            "url": vw.url,
+            "weight_original": vw.weight_original,
+            "weight_unit": vw.weight_unit,
+            "weight_kg": float(vw.weight_kg) if vw.weight_kg else None,
+            "is_valid": vw.is_valid,
+        }
+        for vw in validated_weights
+    ]
 
     # @alg: web-search/aggregate-results
     aggregated = aggregate_results(
@@ -431,6 +496,9 @@ async def run_scrapfly_pipeline(
             aggregated=aggregated,
             status=None,  # incomplete
             error="credits_exhausted",
+            debug_scrapfly_results=debug_scrapfly,
+            debug_validated_prices=debug_validated_prices,
+            debug_validated_weights=debug_validated_weights,
         )
 
     # @alg: web-search/exit-done
@@ -448,6 +516,9 @@ async def run_scrapfly_pipeline(
         extracted_weights=snippet_weights,
         aggregated=aggregated,
         status="done",
+        debug_scrapfly_results=debug_scrapfly,
+        debug_validated_prices=debug_validated_prices,
+        debug_validated_weights=debug_validated_weights,
     )
 
 
@@ -501,5 +572,9 @@ async def full_web_search(
         pending_urls=result.pending_urls,
         snippet_weights=result.extracted_weights,
     )
+
+    # Объединяем debug данные от обоих этапов
+    final_result.debug_serper_results = result.debug_serper_results
+    final_result.debug_filtered_results = result.debug_filtered_results
 
     return final_result
