@@ -88,7 +88,7 @@ async def search_web(
     # @alg: web-search/run-searches
     # Параллельный запуск поисков
     try:
-        price_result, weight_result = await _run_searches(
+        price_result, weight_result, price_urls, weight_urls = await _run_searches(
             smart_article, search_price, search_weight
         )
     except SerperFatalError as e:
@@ -141,8 +141,8 @@ async def search_web(
     # @alg: web-search/merge-prioritize-urls
     pending_urls = _merge_prioritize_urls(
         passed,
-        search_price,
-        search_weight,
+        price_urls,
+        weight_urls,
         urls_with_weight_found,
     )
 
@@ -164,11 +164,17 @@ async def search_web(
 
 async def _run_searches(
     article: str, search_price: bool, search_weight: bool
-) -> tuple[Optional[SerperSearchResult], Optional[SerperSearchResult]]:
+) -> tuple[Optional[SerperSearchResult], Optional[SerperSearchResult], set[str], set[str]]:
     """@alg: web-search/run-searches
 
     Параллельный запуск поисков цены и веса.
     Ошибка одного поиска НЕ отменяет другой.
+
+    Возвращает:
+    - price_result: результат поиска цены
+    - weight_result: результат поиска веса
+    - price_urls: множество URL из price-поиска (для определения флагов)
+    - weight_urls: множество URL из weight-поиска (для определения флагов)
     """
     tasks = []
 
@@ -207,13 +213,22 @@ async def _run_searches(
         else:
             weight_result = r
 
-    return price_result, weight_result
+    # Собираем множества URL по источникам для определения флагов
+    price_urls: set[str] = set()
+    weight_urls: set[str] = set()
+
+    if price_result and price_result.results:
+        price_urls = {r.link for r in price_result.results}
+    if weight_result and weight_result.results:
+        weight_urls = {r.link for r in weight_result.results}
+
+    return price_result, weight_result, price_urls, weight_urls
 
 
 def _merge_prioritize_urls(
     filtered: list[FilteredResult],
-    search_price: bool,
-    search_weight: bool,
+    price_urls: set[str],
+    weight_urls: set[str],
     urls_with_weight_found: set[str],
 ) -> list[PendingURL]:
     """@alg: web-search/merge-prioritize-urls
@@ -222,7 +237,10 @@ def _merge_prioritize_urls(
     1. Дедупликация по домен + path (query string игнорируется)
     2. Приоритетные домены ПЕРВЫМИ
     3. Остальные по порядку появления
-    4. Учёт оптимизаций: URL с извлечённым весом → needs_weight=false
+
+    ОПРЕДЕЛЕНИЕ ФЛАГОВ ПО ИСТОЧНИКУ:
+    - needs_price = URL пришёл из price-поиска
+    - needs_weight = URL пришёл из weight-поиска (и вес не извлечён из snippet)
     """
     # Дедупликация: ключ = домен + path
     seen: dict[str, FilteredResult] = {}
@@ -254,13 +272,14 @@ def _merge_prioritize_urls(
 
     unique.sort(key=priority_key)
 
-    # Формируем pending URLs с флагами
+    # Формируем pending URLs с флагами ПО ИСТОЧНИКУ
     result = []
     for f in unique:
-        needs_price = search_price
-        needs_weight = search_weight and f.url not in urls_with_weight_found
+        # Флаги определяются по тому, ОТКУДА пришла ссылка
+        needs_price = f.url in price_urls
+        needs_weight = f.url in weight_urls and f.url not in urls_with_weight_found
 
-        # Если ничего не нужно — не добавляем
+        # Если ничего не нужно — не добавляем (вес уже извлечён из snippet)
         if not needs_price and not needs_weight:
             continue
 
