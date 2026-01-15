@@ -1,0 +1,278 @@
+"""Основная логика модуля Web Search."""
+
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from typing import Optional
+from urllib.parse import urlparse
+
+from src.config import PRIORITY_DOMAINS
+from src.stages.web_search.filters import FilteredResult, filter_aftermarket_results
+from src.stages.web_search.pending import (
+    PendingURL,
+    check_pending_urls,
+    load_pending_urls,
+    save_pending_urls,
+)
+from src.stages.web_search.serper_client import (
+    SerperFatalError,
+    SerperSearchResult,
+    search_price_serper,
+    search_weight_serper,
+)
+from src.stages.web_search.weight_extractor import (
+    ExtractedWeight,
+    try_extract_weight_from_snippets,
+)
+from src.stages.web_search.storage import save_filter_audit_batch
+
+logger = logging.getLogger(__name__)
+
+
+class NoSearchFlagsError(Exception):
+    """Аномалия: оба флага false (нет целей поиска)."""
+
+    pass
+
+
+class FatalAPIError(Exception):
+    """Критическая ошибка API (STOP BATCH)."""
+
+    def __init__(self, message: str, original_error: Optional[Exception] = None):
+        self.original_error = original_error
+        super().__init__(message)
+
+
+@dataclass
+class WebSearchResult:
+    """Результат работы модуля Web Search."""
+
+    smart_article: str
+    pending_urls: list[PendingURL] = field(default_factory=list)
+    extracted_weights: list[ExtractedWeight] = field(default_factory=list)
+    is_recovery_mode: bool = False
+    error: Optional[str] = None
+
+
+async def search_web(
+    smart_article: str,
+    search_price: bool,
+    search_weight: bool,
+) -> WebSearchResult:
+    """@alg: web-search/start
+
+    Точка входа модуля Web Search.
+    Устанавливает статус 'processing', проверяет pending_urls.
+    """
+    logger.info(f"Web Search START: {smart_article}, price={search_price}, weight={search_weight}")
+
+    # @alg: web-search/check-pending-urls
+    # Проверка: новый поиск или восстановление
+    if await check_pending_urls(smart_article):
+        # Режим ВОССТАНОВЛЕНИЕ — загружаем pending, пропускаем Serper
+        urls = await load_pending_urls(smart_article)
+        logger.info(f"Режим ВОССТАНОВЛЕНИЕ: {len(urls)} pending URLs")
+        return WebSearchResult(
+            smart_article=smart_article,
+            pending_urls=urls,
+            is_recovery_mode=True,
+        )
+
+    # @alg: web-search/check-search-flags
+    # Проверка флагов поиска
+    if not search_price and not search_weight:
+        # @alg: web-search/exit-no-search-flags
+        logger.error(f"АНОМАЛИЯ: оба флага false для {smart_article}")
+        raise NoSearchFlagsError(f"Нет целей поиска для {smart_article}")
+
+    # @alg: web-search/run-searches
+    # Параллельный запуск поисков
+    try:
+        price_result, weight_result = await _run_searches(
+            smart_article, search_price, search_weight
+        )
+    except SerperFatalError as e:
+        # @alg: web-search/exit-fatal-api-error
+        logger.critical(f"FATAL API ERROR: {e}")
+        raise FatalAPIError(str(e), original_error=e)
+
+    # @alg: web-search/check-search-errors
+    # Проверка ошибок (не fatal — продолжаем с пустыми результатами)
+    if price_result and not price_result.success:
+        logger.warning(f"Ошибка поиска цены: {price_result.error}")
+    if weight_result and not weight_result.success:
+        logger.warning(f"Ошибка поиска веса: {weight_result.error}")
+
+    # Собираем результаты от обоих поисков
+    all_serper_results = []
+    if price_result and price_result.results:
+        all_serper_results.extend(price_result.results)
+    if weight_result and weight_result.results:
+        all_serper_results.extend(weight_result.results)
+
+    if not all_serper_results:
+        logger.info(f"Нет результатов от Serper для {smart_article}")
+        return WebSearchResult(smart_article=smart_article)
+
+    # @alg: web-search/filter-aftermarket-results
+    filtered = filter_aftermarket_results(all_serper_results)
+
+    # REQ-12: Аудит фильтрации — сохраняем отфильтрованные URL с причиной
+    rejected = [f for f in filtered if not f.passed]
+    if rejected:
+        await save_filter_audit_batch(
+            smart_article,
+            [(f.url, f.filter_reason or "unknown", f.title, f.snippet) for f in rejected],
+        )
+
+    # @alg: web-search/check-filtered-urls
+    passed = [f for f in filtered if f.passed]
+    if not passed:
+        logger.info(f"Все URL отфильтрованы для {smart_article}")
+        return WebSearchResult(smart_article=smart_article)
+
+    # @alg: web-search/try-extract-weight-from-snippets
+    extracted_weights = []
+    urls_with_weight_found: set[str] = set()
+    if search_weight:
+        extracted_weights = try_extract_weight_from_snippets(passed)
+        urls_with_weight_found = {w.url for w in extracted_weights}
+
+    # @alg: web-search/merge-prioritize-urls
+    pending_urls = _merge_prioritize_urls(
+        passed,
+        search_price,
+        search_weight,
+        urls_with_weight_found,
+    )
+
+    # @alg: web-search/save-pending-urls
+    if pending_urls:
+        await save_pending_urls(smart_article, pending_urls)
+
+    logger.info(
+        f"Web Search DONE: {smart_article}, "
+        f"pending={len(pending_urls)}, weights_from_snippet={len(extracted_weights)}"
+    )
+
+    return WebSearchResult(
+        smart_article=smart_article,
+        pending_urls=pending_urls,
+        extracted_weights=extracted_weights,
+    )
+
+
+async def _run_searches(
+    article: str, search_price: bool, search_weight: bool
+) -> tuple[Optional[SerperSearchResult], Optional[SerperSearchResult]]:
+    """@alg: web-search/run-searches
+
+    Параллельный запуск поисков цены и веса.
+    Ошибка одного поиска НЕ отменяет другой.
+    """
+    tasks = []
+
+    if search_price:
+        tasks.append(search_price_serper(article))
+    else:
+        tasks.append(asyncio.sleep(0, result=None))
+
+    if search_weight:
+        tasks.append(search_weight_serper(article))
+    else:
+        tasks.append(asyncio.sleep(0, result=None))
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    price_result = None
+    weight_result = None
+
+    # Обрабатываем результаты
+    if search_price:
+        r = results[0]
+        if isinstance(r, SerperFatalError):
+            raise r
+        if isinstance(r, Exception):
+            price_result = SerperSearchResult(success=False, error=str(r))
+        else:
+            price_result = r
+
+    if search_weight:
+        # Weight всегда на позиции 1 (price или sleep на позиции 0)
+        r = results[1]
+        if isinstance(r, SerperFatalError):
+            raise r
+        if isinstance(r, Exception):
+            weight_result = SerperSearchResult(success=False, error=str(r))
+        else:
+            weight_result = r
+
+    return price_result, weight_result
+
+
+def _merge_prioritize_urls(
+    filtered: list[FilteredResult],
+    search_price: bool,
+    search_weight: bool,
+    urls_with_weight_found: set[str],
+) -> list[PendingURL]:
+    """@alg: web-search/merge-prioritize-urls
+
+    Объединение и приоритизация URL:
+    1. Дедупликация по домен + path (query string игнорируется)
+    2. Приоритетные домены ПЕРВЫМИ
+    3. Остальные по порядку появления
+    4. Учёт оптимизаций: URL с извлечённым весом → needs_weight=false
+    """
+    # Дедупликация: ключ = домен + path
+    seen: dict[str, FilteredResult] = {}
+    for f in filtered:
+        try:
+            parsed = urlparse(f.url)
+            key = f"{parsed.netloc}{parsed.path}".lower()
+        except Exception:
+            key = f.url
+
+        if key not in seen:
+            seen[key] = f
+
+    unique = list(seen.values())
+
+    # Сортировка: приоритетные домены первыми
+    def priority_key(f: FilteredResult) -> tuple[int, int]:
+        try:
+            parsed = urlparse(f.url)
+            host = parsed.netloc.lower().replace("www.", "")
+            domain = host.split(".")[0] if host else ""
+        except Exception:
+            domain = ""
+
+        # Приоритет: чем меньше индекс в PRIORITY_DOMAINS, тем выше
+        if domain in PRIORITY_DOMAINS:
+            return (0, PRIORITY_DOMAINS.index(domain))
+        return (1, 0)
+
+    unique.sort(key=priority_key)
+
+    # Формируем pending URLs с флагами
+    result = []
+    for f in unique:
+        needs_price = search_price
+        needs_weight = search_weight and f.url not in urls_with_weight_found
+
+        # Если ничего не нужно — не добавляем
+        if not needs_price and not needs_weight:
+            continue
+
+        result.append(PendingURL(
+            url=f.url,
+            needs_price=needs_price,
+            needs_weight=needs_weight,
+            title=f.title,
+            snippet=f.snippet,
+        ))
+
+    logger.info(
+        f"Merge: {len(filtered)} → {len(unique)} уникальных → {len(result)} pending"
+    )
+    return result
