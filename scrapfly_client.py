@@ -80,6 +80,7 @@ class ScrapflyResult:
     # Ошибки и исключения
     error: Optional[str] = None
     exception: Optional[str] = None  # Полный текст ошибки/исключения (без ограничения)
+    raw_response: Optional[object] = None  # Сырой ответ от Scrapfly/AI (для анализа ошибок)
     
     # Объяснение от модели
     explanation: Optional[str] = None  # Объяснение, почему данные не найдены
@@ -260,7 +261,18 @@ async def scrape_url(
 
                     # Проверяем статус
                     if response.status_code == 200:
-                        data = response.json()
+                        raw_text = response.text
+                        try:
+                            data = response.json()
+                        except ValueError as e:
+                            logger.warning(f"Scrapfly invalid JSON for {url[:50]}...: {e}")
+                            return ScrapflyResult(
+                                url=url,
+                                success=False,
+                                error="invalid_json",
+                                exception=str(e),
+                                raw_response=raw_text,
+                            )
 
                         # Проверяем ошибки в result.error
                         error_info = data.get("result", {}).get("error") or {}
@@ -282,6 +294,7 @@ async def scrape_url(
                                 success=False,
                                 error=error_msg,
                                 exception=str(error_info),  # Полный текст ошибки без ограничения
+                                raw_response=data,
                             )
 
                         # Получаем AI extraction result
@@ -335,6 +348,7 @@ async def scrape_url(
                         url=url,
                         success=False,
                         error=f"http_{status}",
+                        raw_response=response.text,
                     )
 
             except (ScrapflyFatalError, ScrapflyCreditsExhausted):

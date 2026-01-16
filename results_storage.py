@@ -45,11 +45,16 @@ async def save_scrapfly_result_atomic(
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     # INSERT в scrapfly_results
+                    raw_response = (
+                        json.dumps(result.raw_response)
+                        if result.raw_response is not None
+                        else None
+                    )
                     await conn.execute(
                         """
                         INSERT INTO image_scraper.scrapfly_results (
                             smart_article, url, price, currency, is_oem, brand,
-                            article_found, in_stock, weight, weight_unit, error, exception
+                            article_found, in_stock, weight, weight_unit, error, raw_response
                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                         ON CONFLICT (smart_article, url) DO UPDATE SET
                             price = EXCLUDED.price,
@@ -61,7 +66,7 @@ async def save_scrapfly_result_atomic(
                             weight = EXCLUDED.weight,
                             weight_unit = EXCLUDED.weight_unit,
                             error = EXCLUDED.error,
-                            exception = EXCLUDED.exception,
+                            raw_response = EXCLUDED.raw_response,
                             created_at = NOW()
                         """,
                         smart_article,
@@ -75,7 +80,7 @@ async def save_scrapfly_result_atomic(
                         result.weight,
                         result.weight_unit,
                         result.error,
-                        result.exception,
+                        raw_response,
                     )
 
                     # DELETE из pending_urls

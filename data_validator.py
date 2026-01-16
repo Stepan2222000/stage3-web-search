@@ -3,12 +3,12 @@
 @alg: web-search/extract-validate-data
 
 Проверка цен:
-- brand != null
+- brand != null (или brand=null + is_oem=true как fallback)
 - brand в OEM_BRANDS (гибкое сравнение: регистр/спецсимволы игнорируются, вхождение OK)
 - цена в границах (PRICE_MIN_VALID, PRICE_MAX_VALID)
 - артикул совпадает с искомым
 
-Примечание: is_oem от AI игнорируется — доверяем нашему списку OEM_BRANDS.
+Примечание: is_oem от AI используется только как fallback, когда brand не определён.
 
 Конвертация:
 - Валюты → USD через currency.py
@@ -26,7 +26,6 @@ from src.config import (
     PRICE_MIN_VALID,
     PRICE_MAX_VALID,
     WEIGHT_CONVERSION,
-    SUPPORTED_CURRENCIES,
 )
 from src.stages.currency import convert_to_usd, ExchangeAPIError
 from src.stages.web_search.scrapfly_client import ScrapflyResult
@@ -205,14 +204,13 @@ async def validate_price(
     Валидация цены от Scrapfly.
 
     Проверки (REQ-4, REQ-5):
-    1. brand != null
+    1. brand != null (или brand=null + is_oem=true как fallback)
     2. brand в OEM_BRANDS (гибкое сравнение: без учёта регистра/спецсимволов + вхождение)
     3. цена в границах
     4. артикул совпадает с искомым
-    5. валюта известна
+    5. валюта известна (или конвертируется через fallback)
 
-    Примечание: is_oem от AI игнорируется — если бренд прошёл проверку по OEM_BRANDS,
-    этого достаточно (AI может ошибаться, наш список брендов надёжнее).
+    Примечание: is_oem от AI используется только если бренд не определён.
 
     Returns:
         ValidatedPrice с price_usd или validation_reason
@@ -231,30 +229,33 @@ async def validate_price(
             validation_reason="price_null",
         )
 
-    # REQ-4.1: brand != null
+    # REQ-4.1: brand != null (fallback: brand=null + is_oem=true)
     if result.brand is None:
-        return ValidatedPrice(
-            url=url,
-            price_usd=None,
-            price_original=result.price,
-            currency=result.currency,
-            brand=None,
-            is_valid=False,
-            validation_reason="brand_null",
-        )
-
-    # REQ-4.2: brand в OEM_BRANDS (гибкое сравнение)
-    # Если бренд прошёл проверку — is_oem от AI игнорируется (AI может ошибаться)
-    if not is_brand_oem(result.brand):
-        return ValidatedPrice(
-            url=url,
-            price_usd=None,
-            price_original=result.price,
-            currency=result.currency,
-            brand=result.brand,
-            is_valid=False,
-            validation_reason="brand_not_oem",
-        )
+        if result.is_oem is not True:
+            return ValidatedPrice(
+                url=url,
+                price_usd=None,
+                price_original=result.price,
+                currency=result.currency,
+                brand=None,
+                is_valid=False,
+                validation_reason="brand_null",
+            )
+        validated_brand = None
+    else:
+        # REQ-4.2: brand в OEM_BRANDS (гибкое сравнение)
+        # Если бренд прошёл проверку — is_oem от AI игнорируется (AI может ошибаться)
+        if not is_brand_oem(result.brand):
+            return ValidatedPrice(
+                url=url,
+                price_usd=None,
+                price_original=result.price,
+                currency=result.currency,
+                brand=result.brand,
+                is_valid=False,
+                validation_reason="brand_not_oem",
+            )
+        validated_brand = result.brand
 
     # REQ-5: Артикул должен быть найден и совпадать
     if not result.article_found:
@@ -263,7 +264,7 @@ async def validate_price(
             price_usd=None,
             price_original=result.price,
             currency=result.currency,
-            brand=result.brand,
+            brand=validated_brand,
             is_valid=False,
             validation_reason="article_not_found",
         )
@@ -274,7 +275,7 @@ async def validate_price(
             price_usd=None,
             price_original=result.price,
             currency=result.currency,
-            brand=result.brand,
+            brand=validated_brand,
             is_valid=False,
             validation_reason="article_mismatch",
         )
@@ -286,20 +287,20 @@ async def validate_price(
             price_usd=None,
             price_original=result.price,
             currency=result.currency,
-            brand=result.brand,
+            brand=validated_brand,
             is_valid=False,
             validation_reason="out_of_stock",
         )
 
     # REQ-3: Валюта известна
-    currency = result.currency
-    if not currency or currency.upper() not in SUPPORTED_CURRENCIES:
+    currency = result.currency.upper().strip() if result.currency else None
+    if not currency:
         return ValidatedPrice(
             url=url,
             price_usd=None,
             price_original=result.price,
             currency=currency,
-            brand=result.brand,
+            brand=validated_brand,
             is_valid=False,
             validation_reason="currency_unknown",
         )
@@ -313,7 +314,7 @@ async def validate_price(
             price_usd=None,
             price_original=result.price,
             currency=currency,
-            brand=result.brand,
+            brand=validated_brand,
             is_valid=False,
             validation_reason="currency_conversion_failed",
         )
@@ -325,7 +326,7 @@ async def validate_price(
             price_usd=price_usd,
             price_original=result.price,
             currency=currency,
-            brand=result.brand,
+            brand=validated_brand,
             is_valid=False,
             validation_reason="price_out_of_range",
         )
@@ -336,7 +337,7 @@ async def validate_price(
         price_usd=price_usd,
         price_original=result.price,
         currency=currency,
-        brand=result.brand,
+        brand=validated_brand,
         is_valid=True,
         validation_reason=None,
     )
