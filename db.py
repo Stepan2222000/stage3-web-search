@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import threading
 from typing import Optional
 
 import asyncpg
@@ -17,13 +18,19 @@ logger = logging.getLogger(__name__)
 # Единый connection pool для всего модуля
 _pool: Optional[asyncpg.Pool] = None
 _pool_lock: asyncio.Lock | None = None
+_pool_lock_loop: asyncio.AbstractEventLoop | None = None
+_pool_lock_guard = threading.Lock()
 
 
 def _get_lock() -> asyncio.Lock:
-    """Получить lock (создаётся при первом вызове в текущем event loop)."""
-    global _pool_lock
-    if _pool_lock is None:
-        _pool_lock = asyncio.Lock()
+    """Получить lock (создаётся лениво в текущем event loop)."""
+    global _pool_lock, _pool_lock_loop
+    loop = asyncio.get_running_loop()
+    if _pool_lock is None or _pool_lock_loop is not loop:
+        with _pool_lock_guard:
+            if _pool_lock is None or _pool_lock_loop is not loop:
+                _pool_lock = asyncio.Lock()
+                _pool_lock_loop = loop
     return _pool_lock
 
 

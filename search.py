@@ -16,6 +16,8 @@ from src.stages.web_search.pending import (
     check_pending_urls,
     load_pending_urls,
     save_pending_urls,
+    load_pending_snippet_weights,
+    save_pending_snippet_weights,
 )
 from src.stages.web_search.results_storage import (
     save_scrapfly_result_atomic,
@@ -141,10 +143,12 @@ async def search_web(
     if await check_pending_urls(smart_article):
         # Режим ВОССТАНОВЛЕНИЕ — загружаем pending, пропускаем Serper
         urls = await load_pending_urls(smart_article)
+        extracted_weights = await load_pending_snippet_weights(smart_article)
         logger.info(f"Режим ВОССТАНОВЛЕНИЕ: {len(urls)} pending URLs")
         return WebSearchResult(
             smart_article=smart_article,
             pending_urls=urls,
+            extracted_weights=extracted_weights,
             is_recovery_mode=True,
         )
 
@@ -187,7 +191,22 @@ async def search_web(
 
     if not all_serper_results:
         logger.info(f"Нет результатов от Serper для {smart_article}")
-        return WebSearchResult(smart_article=smart_article, debug_serper_results=debug_serper)
+        aggregated = AggregatedResult(
+            min_price_usa=None,
+            min_price_source_url=None,
+            min_price_brand=None,
+            weight_kg=None,
+            weight_source=None,
+            all_prices=[],
+            search_stats={"serper_results": 0},
+        )
+        await save_web_search_result(smart_article, aggregated, status="done")
+        return WebSearchResult(
+            smart_article=smart_article,
+            status="done",
+            aggregated=aggregated,
+            debug_serper_results=debug_serper,
+        )
 
     # @alg: web-search/filter-aftermarket-results
     filtered = filter_aftermarket_results(all_serper_results)
@@ -210,8 +229,24 @@ async def search_web(
     passed = [f for f in filtered if f.passed]
     if not passed:
         logger.info(f"Все URL отфильтрованы для {smart_article}")
+        aggregated = AggregatedResult(
+            min_price_usa=None,
+            min_price_source_url=None,
+            min_price_brand=None,
+            weight_kg=None,
+            weight_source=None,
+            all_prices=[],
+            search_stats={
+                "serper_results": len(all_serper_results),
+                "filtered_out": "all",
+                "total_urls": len(filtered),
+            },
+        )
+        await save_web_search_result(smart_article, aggregated, status="done")
         return WebSearchResult(
             smart_article=smart_article,
+            status="done",
+            aggregated=aggregated,
             debug_serper_results=debug_serper,
             debug_filtered_results=debug_filtered,
         )
@@ -234,6 +269,8 @@ async def search_web(
     # @alg: web-search/save-pending-urls
     if pending_urls:
         await save_pending_urls(smart_article, pending_urls)
+        if extracted_weights:
+            await save_pending_snippet_weights(smart_article, extracted_weights)
 
     logger.info(
         f"Web Search DONE: {smart_article}, "
@@ -563,7 +600,7 @@ async def full_web_search(
     search_price: bool,
     search_weight: bool,
 ) -> WebSearchResult:
-    """@alg: web-search/start (full pipeline)
+    """@alg: web-search/full-start
 
     Полный цикл Web Search: Serper → фильтрация → Scrapfly → сохранение.
 

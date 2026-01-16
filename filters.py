@@ -66,6 +66,13 @@ def filter_aftermarket_results(results: list[SerperResult]) -> list[FilteredResu
         except Exception:
             domain = ""
 
+        if not domain:
+            filtered.append(FilteredResult(
+                url=r.link, title=r.title, snippet=r.snippet,
+                passed=False, filter_reason="invalid_domain"
+            ))
+            continue
+
         # Проверка allowlist (если включён и не пустой)
         if DOMAIN_FILTER_USE_ALLOWLIST and DOMAIN_ALLOWLIST:
             if domain not in DOMAIN_ALLOWLIST:

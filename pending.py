@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from src.stages.web_search.db import get_pool
+from src.stages.web_search.weight_extractor import ExtractedWeight
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,84 @@ class PendingURL:
     needs_weight: bool
     title: Optional[str] = None
     snippet: Optional[str] = None
+
+
+async def load_pending_snippet_weights(smart_article: str) -> list[ExtractedWeight]:
+    """Загрузка snippet weights для режима восстановления."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT url, value, unit, value_kg
+            FROM image_scraper.pending_snippet_weights
+            WHERE smart_article = $1
+            ORDER BY id
+            """,
+            smart_article,
+        )
+
+    weights: list[ExtractedWeight] = []
+    for row in rows:
+        if row["value"] is None or row["value_kg"] is None or not row["unit"]:
+            logger.warning(f"Пропуск snippet weight с пустыми данными: {row['url']}")
+            continue
+        weights.append(ExtractedWeight(
+            url=row["url"],
+            value=float(row["value"]),
+            unit=row["unit"],
+            value_kg=float(row["value_kg"]),
+        ))
+    logger.info(f"Загружено snippet weights для {smart_article}: {len(weights)}")
+    return weights
+
+
+async def save_pending_snippet_weights(
+    smart_article: str,
+    weights: list[ExtractedWeight],
+) -> None:
+    """Сохранение snippet weights для восстановления."""
+    if not weights:
+        return
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.executemany(
+            """
+            INSERT INTO image_scraper.pending_snippet_weights
+                (smart_article, url, value, unit, value_kg)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (smart_article, url) DO UPDATE
+            SET value = EXCLUDED.value,
+                unit = EXCLUDED.unit,
+                value_kg = EXCLUDED.value_kg,
+                created_at = NOW()
+            """,
+            [
+                (
+                    smart_article,
+                    w.url,
+                    w.value,
+                    w.unit,
+                    w.value_kg,
+                )
+                for w in weights
+            ],
+        )
+    logger.info(f"Сохранены snippet weights для {smart_article}: {len(weights)}")
+
+
+async def clear_pending_snippet_weights(smart_article: str) -> None:
+    """Очистить snippet weights после успешной обработки."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        deleted = await conn.execute(
+            """
+            DELETE FROM image_scraper.pending_snippet_weights
+            WHERE smart_article = $1
+            """,
+            smart_article,
+        )
+    logger.info(f"Snippet weights очищены для {smart_article}: {deleted}")
 
 
 async def check_pending_urls(smart_article: str) -> bool:
